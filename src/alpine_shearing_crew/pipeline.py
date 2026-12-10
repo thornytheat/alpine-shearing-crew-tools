@@ -13,6 +13,11 @@ from alpine_shearing_crew.crew_match_accum.service import CrewMatchAccumulator
 from alpine_shearing_crew.fleece_route_norm.service import FleeceRouteNormalizer
 from alpine_shearing_crew.flock_pasture_in.contracts import PastureCrewPair, WindowSlicePolicy
 from alpine_shearing_crew.flock_pasture_in.service import PastureIngestionService
+from alpine_shearing_crew.pasture_ckpt_repo.contracts import (
+    CommitLedgerReceipt,
+    CommitReplayRecord,
+    IdempotencyConflictError,
+)
 from alpine_shearing_crew.pasture_ckpt_repo.service import PastureCheckpointRepo
 from alpine_shearing_crew.shearing_replay.service import ShearingReplayVerifier
 from alpine_shearing_crew.storm_window_fence.service import StormWindowFenceService
@@ -52,7 +57,28 @@ class AlpineShearingPipeline:
         expected_epoch: int | None = None,
         expected_generation: int | None = None,
     ) -> dict[str, Any]:
-        """Execute full causal ingest -> norm -> storm fence -> micro-batch commit."""
+        """Execute full causal ingest -> norm -> storm fence -> micro-batch commit.
+
+        Timeout retries of an already committed batch are resolved before any
+        optimistic fence or recomputation: when ``batch_key`` exists with the
+        same canonical payload digest the frozen original receipt and
+        same-version ranking are returned.  A reused key with different content
+        still raises :class:`IdempotencyConflictError` (HTTP 409), and a new
+        key carrying a stale version still fails the fence (HTTP 409).
+        """
+        policy = WindowSlicePolicy(
+            cutoff_week=cutoff_week, micro_batch_size=max(1, int(micro_batch_size))
+        )
+        window = self.ingestion.ingest_window(raw_records, policy)
+
+        replay = self.repo.get_commit_replay(batch_key)
+        if replay is not None:
+            if replay.payload_digest != window.window_digest:
+                raise IdempotencyConflictError(
+                    f"batch_key '{batch_key}' already committed with a different payload digest"
+                )
+            return self._build_replay_response(replay)
+
         head = self.repo.get_live_head()
         sub_epoch = head.epoch_id if expected_epoch is None else int(expected_epoch)
         sub_gen = head.fence_generation if expected_generation is None else int(expected_generation)
@@ -63,9 +89,6 @@ class AlpineShearingPipeline:
         ):
             self.sync_accumulator()
 
-        window = self.ingestion.ingest_window(
-            raw_records, WindowSlicePolicy(cutoff_week=cutoff_week, micro_batch_size=max(1, micro_batch_size))
-        )
         norm_res = self.normalizer.normalize_window(window.records)
         baseline = self.storm_fence.fit_moisture_baseline(norm_res.vectors)
         storm = self.storm_fence.evaluate_window(
@@ -80,20 +103,54 @@ class AlpineShearingPipeline:
             )
 
         step = self.accumulator.commit_epoch()
+        artifacts = {
+            "exclusion_stats": window.stats.to_dict(),
+            "quarantined_camps": list(storm.quarantined_camps),
+            "attenuated_camps": list(storm.attenuated_camps),
+        }
         receipt = self.repo.commit_epoch_batch(
             batch_key, window.window_digest, head.epoch_id, head.fence_generation,
             step, storm.verdicts, [v.canonical_key() for v in norm_res.vectors],
+            artifacts=artifacts,
         )
         if receipt.idempotent_replay:
+            # A concurrent identical retry won the atomic insert race; the
+            # ledger owns the original commit, so serve its frozen artifact and
+            # realign the in-memory accumulator to the persisted head.
             self.sync_accumulator()
+            replay = self.repo.get_commit_replay(batch_key)
+            if replay is not None and replay.payload_digest == window.window_digest:
+                return self._build_replay_response(replay)
+            raise IdempotencyConflictError(
+                f"batch_key '{batch_key}' already committed with a different payload digest"
+            )
 
         return {
             "receipt": receipt.to_dict(),
             "step": step.to_dict(),
-            "exclusion_stats": window.stats.to_dict(),
-            "quarantined_camps": list(storm.quarantined_camps),
-            "attenuated_camps": list(storm.attenuated_camps),
+            **artifacts,
             "ranked_camps": [r.to_dict() for r in step.reduction_summary.ranked_camps],
+        }
+
+    @staticmethod
+    def _build_replay_response(replay: CommitReplayRecord) -> dict[str, Any]:
+        """Assemble the original success payload with a replay-marked receipt."""
+        receipt = CommitLedgerReceipt(
+            batch_key=replay.batch_key,
+            committed_epoch=replay.epoch_id,
+            fence_generation=replay.fence_generation,
+            weights=replay.weights,
+            idempotent_replay=True,
+            storm_holds_recorded=replay.storm_holds_recorded,
+        )
+        artifacts = replay.artifacts or {}
+        return {
+            "receipt": receipt.to_dict(),
+            "step": replay.step_payload,
+            "exclusion_stats": artifacts.get("exclusion_stats", {}),
+            "quarantined_camps": list(artifacts.get("quarantined_camps", [])),
+            "attenuated_camps": list(artifacts.get("attenuated_camps", [])),
+            "ranked_camps": [dict(camp) for camp in replay.ranked_camps],
         }
 
     def list_epochs_summary(self) -> dict[str, Any]:

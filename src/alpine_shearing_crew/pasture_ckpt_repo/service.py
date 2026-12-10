@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sqlite3
 import time
-from typing import Sequence
+from typing import Any, Mapping, Sequence
 
 from alpine_shearing_crew.crew_match_accum.contracts import (
     DEFAULT_DISPATCH_WEIGHTS,
@@ -17,6 +17,7 @@ from alpine_shearing_crew.storm_window_fence.contracts import CampStormVerdict
 
 from .contracts import (
     CommitLedgerReceipt,
+    CommitReplayRecord,
     ConcurrencyConflictError,
     EpochSnapshot,
     IdempotencyConflictError,
@@ -36,11 +37,23 @@ _SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS crew_commits ("
     "batch_key TEXT PRIMARY KEY, epoch_id INTEGER NOT NULL, fence_generation INTEGER NOT NULL, "
     "payload_digest TEXT NOT NULL, weights_json TEXT NOT NULL, gradients_json TEXT NOT NULL, "
-    "camp_keys_json TEXT NOT NULL, retracted INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL);",
+    "camp_keys_json TEXT NOT NULL, retracted INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, "
+    "ranked_camps_json TEXT NOT NULL DEFAULT '[]', step_json TEXT, "
+    "artifacts_json TEXT NOT NULL DEFAULT '{}', holds_recorded INTEGER NOT NULL DEFAULT 0);",
     "CREATE TABLE IF NOT EXISTS storm_holds ("
     "hold_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_key TEXT NOT NULL, epoch_id INTEGER NOT NULL, "
     "camp_id TEXT NOT NULL, valley_id TEXT NOT NULL, status TEXT NOT NULL, "
     "attenuation_weight REAL NOT NULL, reason TEXT NOT NULL, created_at REAL NOT NULL);",
+)
+
+# Additive columns introduced for frozen idempotent replay snapshots.  Kept as
+# an explicit migration so file-backed ledgers created by older builds upgrade
+# in place without losing their commit history.
+_COMMIT_COLUMN_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("ranked_camps_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("step_json", "TEXT"),
+    ("artifacts_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("holds_recorded", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
@@ -76,6 +89,7 @@ class PastureCheckpointRepo:
         try:
             for ddl in _SCHEMA_SQL:
                 cur.execute(ddl)
+            self._migrate_commit_columns(cur)
             if not cur.execute("SELECT 1 FROM ledger_head WHERE id = 1;").fetchone():
                 cur.execute(
                     "INSERT INTO ledger_head (id, current_epoch, fence_generation, current_weights_json, updated_at) "
@@ -93,6 +107,14 @@ class PastureCheckpointRepo:
             cur.execute("ROLLBACK;")
             raise
 
+    @staticmethod
+    def _migrate_commit_columns(cur: sqlite3.Cursor) -> None:
+        """Add replay-snapshot columns to a legacy ``crew_commits`` table."""
+        existing = {str(row[1]) for row in cur.execute("PRAGMA table_info(crew_commits);").fetchall()}
+        for column, declaration in _COMMIT_COLUMN_MIGRATIONS:
+            if column not in existing:
+                cur.execute(f"ALTER TABLE crew_commits ADD COLUMN {column} {declaration};")
+
     def close(self) -> None:
         self._conn.close()
 
@@ -109,6 +131,47 @@ class PastureCheckpointRepo:
             weights=self._parse_weights(row["current_weights_json"]),
             epoch_id=int(row["current_epoch"]),
             fence_generation=int(row["fence_generation"]),
+        )
+
+    def get_commit_replay(self, batch_key: str) -> CommitReplayRecord | None:
+        """Load the frozen artifact of a committed batch for exact retry replay.
+
+        Returns ``None`` when the ``batch_key`` has never been committed.  The
+        caller must compare ``payload_digest`` with the recomputed request
+        digest so that same-key/different-content requests remain conflicts.
+        """
+        row = self._conn.execute(
+            "SELECT batch_key, epoch_id, fence_generation, payload_digest, weights_json, "
+            "ranked_camps_json, step_json, artifacts_json, holds_recorded, retracted "
+            "FROM crew_commits WHERE batch_key = ?;",
+            (batch_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        ranked_raw = json.loads(row["ranked_camps_json"] or "[]")
+        step_raw = json.loads(row["step_json"]) if row["step_json"] else {}
+        artifacts_raw = json.loads(row["artifacts_json"] or "{}")
+        return CommitReplayRecord(
+            batch_key=str(row["batch_key"]),
+            epoch_id=int(row["epoch_id"]),
+            fence_generation=int(row["fence_generation"]),
+            payload_digest=str(row["payload_digest"]),
+            weights=self._parse_weights(row["weights_json"]),
+            ranked_camps=tuple(dict(item) for item in ranked_raw),
+            step_payload=dict(step_raw),
+            artifacts=dict(artifacts_raw),
+            storm_holds_recorded=int(row["holds_recorded"] or 0),
+            retracted=bool(int(row["retracted"])),
+        )
+
+    def count_commit_storm_holds(self, batch_key: str) -> int:
+        """Count commit-time storm audit rows, excluding later retraction rows."""
+        return int(
+            self._conn.execute(
+                "SELECT COUNT(*) FROM storm_holds "
+                "WHERE batch_key = ? AND status <> 'retracted';",
+                (batch_key,),
+            ).fetchone()[0]
         )
 
     def list_epochs(self) -> list[EpochSnapshot]:
@@ -151,6 +214,7 @@ class PastureCheckpointRepo:
         step: AccumCommitStep,
         storm_verdicts: Sequence[CampStormVerdict] = (),
         camp_keys: Sequence[tuple[str, str, str, int]] = (),
+        artifacts: Mapping[str, Any] | None = None,
     ) -> CommitLedgerReceipt:
         """Atomically persist one epoch step with idempotency and optimistic fencing."""
         if not batch_key.strip():
@@ -170,7 +234,8 @@ class PastureCheckpointRepo:
                         f"batch_key '{batch_key}' already committed with different payload digest"
                     )
                 holds_cnt = cur.execute(
-                    "SELECT COUNT(*) FROM storm_holds WHERE batch_key = ?;", (batch_key,)
+                    "SELECT COUNT(*) FROM storm_holds WHERE batch_key = ? AND status <> 'retracted';",
+                    (batch_key,),
                 ).fetchone()[0]
                 cur.execute("COMMIT;")
                 return CommitLedgerReceipt(
@@ -189,6 +254,13 @@ class PastureCheckpointRepo:
             weights_json = json.dumps(list(step.updated_weights))
             grads_json = json.dumps(list(step.applied_gradients))
             camps_json = json.dumps([list(k) for k in camp_keys])
+            ranked_json = json.dumps(
+                [ranked.to_dict() for ranked in step.reduction_summary.ranked_camps],
+                ensure_ascii=False,
+            )
+            step_json = json.dumps(step.to_dict(), ensure_ascii=False)
+            artifacts_json = json.dumps(dict(artifacts or {}), ensure_ascii=False, sort_keys=True)
+            holds_recorded = sum(1 for verdict in storm_verdicts if verdict.status != "clear")
             new_epoch = step.next_epoch_id
             cur.execute(
                 "INSERT OR REPLACE INTO pasture_epochs "
@@ -201,11 +273,15 @@ class PastureCheckpointRepo:
             )
             cur.execute(
                 "INSERT INTO crew_commits "
-                "(batch_key, epoch_id, fence_generation, payload_digest, weights_json, gradients_json, camp_keys_json, retracted, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?);",
-                (batch_key, new_epoch, live_gen, payload_digest, weights_json, grads_json, camps_json, now),
+                "(batch_key, epoch_id, fence_generation, payload_digest, weights_json, gradients_json, "
+                "camp_keys_json, retracted, created_at, ranked_camps_json, step_json, artifacts_json, "
+                "holds_recorded) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?);",
+                (
+                    batch_key, new_epoch, live_gen, payload_digest, weights_json, grads_json,
+                    camps_json, now, ranked_json, step_json, artifacts_json, holds_recorded,
+                ),
             )
-            holds_recorded = 0
             for verdict in storm_verdicts:
                 if verdict.status != "clear":
                     cur.execute(
@@ -217,7 +293,6 @@ class PastureCheckpointRepo:
                             verdict.status, verdict.attenuation_weight, verdict.reason, now,
                         ),
                     )
-                    holds_recorded += 1
             cur.execute(
                 "UPDATE ledger_head SET current_epoch = ?, current_weights_json = ?, updated_at = ? WHERE id = 1;",
                 (new_epoch, weights_json, now),

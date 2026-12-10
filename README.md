@@ -18,9 +18,19 @@ Run local CLI probes:
 ```bash
 PYTHONPATH=src python3 -m alpine_shearing_crew.cli demo
 PYTHONPATH=src python3 -m alpine_shearing_crew.cli bench --items 240 --batches 8
+PYTHONPATH=src python3 -m alpine_shearing_crew.cli retry-bench --items 240 --retries 96 --concurrency 32
 PYTHONPATH=src python3 -m alpine_shearing_crew.cli fault-replay
 PYTHONPATH=src python3 -m alpine_shearing_crew.cli serve --host 127.0.0.1 --port 8080
 ```
+
+Timeout retransmissions are idempotent at the commit boundary: an exact retry
+(same `batch_key` and canonical payload digest) — including one still carrying
+the original pre-commit `expected_epoch`/`expected_generation` — returns the
+original receipt and the frozen same-version ranking without recomputation or
+ledger mutation, while same-key/different-content and new-key/stale-version
+requests still receive `409`. `cli retry-bench` bursts mixed version-carrying
+and version-omitted retries and reports retry P95 plus traced/RSS peak memory
+against the resource red lines.
 
 ## Architecture & Domain Modules
 

@@ -2,6 +2,7 @@
 
 from .contracts import (
     CommitLedgerReceipt,
+    CommitReplayRecord,
     ConcurrencyConflictError,
     EpochSnapshot,
     IdempotencyConflictError,
@@ -13,6 +14,7 @@ from .service import PastureCheckpointRepo
 
 __all__ = [
     "CommitLedgerReceipt",
+    "CommitReplayRecord",
     "ConcurrencyConflictError",
     "EpochSnapshot",
     "IdempotencyConflictError",

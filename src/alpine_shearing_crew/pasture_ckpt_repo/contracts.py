@@ -63,6 +63,28 @@ class CommitLedgerReceipt:
 
 
 @dataclass(frozen=True)
+class CommitReplayRecord:
+    """Frozen commit artifact used to serve exact timeout retries.
+
+    A retried ``batch_key`` with a matching payload digest must return the
+    original receipt together with the *same* ranking/step snapshot that was
+    produced by the first successful commit, regardless of the ledger head
+    version carried by the retry request or the weights currently live.
+    """
+
+    batch_key: str
+    epoch_id: int
+    fence_generation: int
+    payload_digest: str
+    weights: tuple[float, float, float, float]
+    ranked_camps: tuple[dict[str, Any], ...]
+    step_payload: dict[str, Any]
+    artifacts: dict[str, Any]
+    storm_holds_recorded: int
+    retracted: bool
+
+
+@dataclass(frozen=True)
 class RollbackReceipt:
     """Receipt returned after rolling back the ledger to an earlier epoch."""
 

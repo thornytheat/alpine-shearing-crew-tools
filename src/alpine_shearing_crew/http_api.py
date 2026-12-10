@@ -107,6 +107,13 @@ def create_http_server(host: str, port: int, pipeline: AlpineShearingPipeline) -
     """Instantiate a ThreadingHTTPServer bound to the given host and port."""
     router = ShearingHTTPRouter(pipeline)
 
+    class ShearingHTTPServer(ThreadingHTTPServer):
+        # Bursts of timeout retransmissions open many connections at once; the
+        # stdlib default backlog of 5 makes clients queue/timeout under load.
+        request_queue_size = 128
+        daemon_threads = True
+        allow_reuse_address = True
+
     class ShearingRequestHandler(BaseHTTPRequestHandler):
         def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
             encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -129,4 +136,4 @@ def create_http_server(host: str, port: int, pipeline: AlpineShearingPipeline) -
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-    return ThreadingHTTPServer((host, port), ShearingRequestHandler)
+    return ShearingHTTPServer((host, port), ShearingRequestHandler)
